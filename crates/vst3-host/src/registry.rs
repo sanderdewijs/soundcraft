@@ -251,24 +251,71 @@ pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
-    {
+    let cached = {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = r.infos.get(id)
+        let cached = r.infos.get(id).copied();
+        if let Some(i) = cached
             && !(r.provisional.contains(id) && on_main_thread())
         {
-            return Some(*i);
+            return Some(i);
         }
         if r.failed.contains(id) {
             return None;
         }
-    }
+        cached
+    };
     // Instantiate once to learn the parameters (VST3 exposes them only on a live controller).
-    instantiate_raw(id).ok().map(|(_, info)| info)
+    let built = instantiate_raw(id).map(|(_, info)| info);
+    keep_provisional_on_failure(&mut registry().lock().unwrap_or_else(PoisonError::into_inner), id, cached, built)
+}
+
+/// The info a lookup returns after it tried to build one. When the main-thread rebuild of a
+/// provisional info fails (a plugin limited to one instance that is already loaded, say), the
+/// provisional info is kept, step-number labels and all, instead of losing the plugin's
+/// parameters. It is then final: the plugin did instantiate before, so it is not marked failed,
+/// and the rebuild is not tried again on every frame.
+fn keep_provisional_on_failure(
+    r: &mut Registry,
+    id: &str,
+    cached: Option<&'static PluginInfo>,
+    built: Result<&'static PluginInfo, Vst3Error>,
+) -> Option<&'static PluginInfo> {
+    match (built, cached) {
+        (Ok(info), _) => Some(info),
+        (Err(e), Some(info)) => {
+            log::warn!("{e}; keeping the parameter info read off the main thread");
+            r.failed.remove(id);
+            r.provisional.remove(id);
+            Some(info)
+        }
+        (Err(_), None) => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_main_thread_rebuild_keeps_the_provisional_info() {
+        let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
+            id: "vst3:test",
+            name: "Test",
+            short_name: "Test",
+            category: soundcraft_dsp::Category::Eq,
+            params: &[],
+            is_instrument: false,
+            audiosuite: false,
+        }));
+        let mut r = Registry::default();
+        r.provisional.insert("x".into());
+        r.failed.insert("x".into());
+        let err = || Err(Vst3Error::Instantiate("x".into(), "one instance only".into()));
+        assert_eq!(keep_provisional_on_failure(&mut r, "x", Some(info), err()).map(|i| i.name), Some("Test"));
+        assert!(!r.failed.contains("x"), "it instantiated before, so a later insert may still try");
+        assert!(!r.provisional.contains("x"), "not rebuilt again on every frame");
+        assert!(keep_provisional_on_failure(&mut r, "y", None, err()).is_none(), "nothing cached, nothing to keep");
+    }
 
     #[test]
     fn unit_labels_map() {
