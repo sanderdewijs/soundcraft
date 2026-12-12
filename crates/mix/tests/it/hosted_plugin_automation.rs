@@ -1,6 +1,6 @@
 //! Automation reaches a hosted plug-in end to end: a session with the VST3 fixture's gain plug-in
 //! on an insert and a lane for its Gain parameter renders at the level the lane asks for.
-#[path = "../../../vst3-host/tests/common/mod.rs"]
+#[path = "../../../vst3-host/tests/common/fixture.rs"]
 mod common;
 
 use craft_audio::AudioBuffer;
